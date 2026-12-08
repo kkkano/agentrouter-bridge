@@ -1,0 +1,1 @@
+{"name":"local.codex-gemini-stream","type":"module","exports":{"./server":"./server.js"}}
