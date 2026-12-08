@@ -1,4 +1,4 @@
-# Codex Gemini Bridge
+# agentrouter-bridge
 
 在 Windows 的 Codex CLI 里使用 AgentRouter 上的 Gemini 4 Neon 和 Carbon。Codex 仍负责当前目录、对话和工具权限。OpenCode 用 Gemini 原生协议发出模型请求，本机 Python 转接程序把结果转换成 Codex 能处理的 Responses 事件。
 
@@ -16,8 +16,8 @@ OpenCode 支持在 PATH 中提供官方独立版 `opencode.exe`，也支持通�
 从要使用的项目目录运行启动脚本。把下面的路径换成实际克隆路径。
 
 ```powershell
-& 'C:\path\to\codex-gemini-bridge\codex-gemini.ps1'
-& 'C:\path\to\codex-gemini-bridge\codex-gemini.ps1' -m gemini-4-carbon
+& 'C:\path\to\agentrouter-bridge\codex-gemini.ps1'
+& 'C:\path\to\agentrouter-bridge\codex-gemini.ps1' -m gemini-4-carbon
 ```
 
 首次运行时在提示里输入 AgentRouter API Key。脚本也接受当前进程中的 `AGENTROUTER_API_KEY`。默认模型是 Neon。Carbon 的最高推理档是 `high`，Neon 支持 `xhigh`。
