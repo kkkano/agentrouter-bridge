@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $bridgePath = Join-Path $PSScriptRoot 'bin\codex-gemini.py'
-$scopedVariables = @('AGENTROUTER_OPENCODE_API_KEY', 'HTTPS_PROXY', 'HTTP_PROXY')
+$scopedVariables = @('AGENTROUTER_API_KEY', 'HTTPS_PROXY', 'HTTP_PROXY')
 $previous = @{}
 foreach ($name in $scopedVariables) {
     $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -17,7 +17,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($key)) {
         throw 'An AgentRouter API key is required.'
     }
-    $env:AGENTROUTER_OPENCODE_API_KEY = $key.Trim()
+    $env:AGENTROUTER_API_KEY = $key.Trim()
     if (-not $env:HTTPS_PROXY) {
         $endpoint = [uri]'https://agentrouter.org'
         $proxy = [Net.WebRequest]::GetSystemWebProxy().GetProxy($endpoint)

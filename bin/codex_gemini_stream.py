@@ -2,17 +2,98 @@ import base64
 import json
 import os
 import secrets
-import subprocess
-import tempfile
+import sqlite3
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp"}
+MODELS = ("gemini-4-neon", "gemini-4-carbon")
+BASE_URL = "https://agentrouter.org/v1beta"
+USER_AGENT = "opencode/1.0.0"
+REQUEST_TIMEOUT = 150
+MAX_STORED_CALLS = 5000
+RETRY_STATUSES = {429, 502, 503, 504}
+MAX_RETRIES = 3
+
+
+def default_store_path():
+    root = os.environ.get("LOCALAPPDATA")
+    base = Path(root) if root else Path.home() / ".cache"
+    return base / "agentrouter-bridge" / "calls.sqlite3"
+
+
+class CallStore:
+    """Persist original Gemini functionCall parts (with thought signatures) across restarts."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else default_store_path()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS tool_calls ("
+            "call_id TEXT PRIMARY KEY, "
+            "part_json TEXT NOT NULL, "
+            "created_at REAL NOT NULL)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tool_calls_created_at "
+            "ON tool_calls(created_at DESC)"
+        )
+        self._conn.commit()
+        self._writes = 0
+
+    def get(self, call_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT part_json FROM tool_calls WHERE call_id = ?", (call_id,)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def __setitem__(self, call_id, part):
+        encoded = json.dumps(part, ensure_ascii=False, separators=(",", ":"))
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO tool_calls (call_id, part_json, created_at) VALUES (?, ?, ?)",
+                (call_id, encoded, now),
+            )
+            self._writes += 1
+            if self._writes % 100 == 0:
+                self._conn.execute(
+                    "DELETE FROM tool_calls WHERE call_id NOT IN ("
+                    "SELECT call_id FROM tool_calls ORDER BY created_at DESC LIMIT ?)",
+                    (MAX_STORED_CALLS,),
+                )
+            self._conn.commit()
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+
+def resolve_model(payload):
+    model = payload.get("model")
+    if model not in MODELS:
+        raise ValueError(f"Unknown model. Available: {', '.join(MODELS)}.")
+    effort = (payload.get("reasoning") or {}).get("effort")
+    effort = {"minimal": "low", "max": "xhigh"}.get(effort, effort)
+    if model == "gemini-4-carbon":
+        if effort == "xhigh" or effort is None:
+            effort = "high"
+    if effort not in ("low", "medium", "high", "xhigh"):
+        effort = None
+    return model, effort
 
 
 def model_request(payload, previous_calls):
     """Translate message parts and the regular function tools exposed by Codex."""
+    model, effort = resolve_model(payload)
     system = []
     contents = []
     image_types = {f"data:{mime};base64": mime for mime in IMAGE_TYPES}
@@ -107,56 +188,98 @@ def model_request(payload, previous_calls):
         if isinstance(choice, dict) and choice.get("name") in declarations:
             function_choice["allowedFunctionNames"] = [choice["name"]]
         request["toolConfig"] = {"functionCallingConfig": function_choice}
+    generation_config = {}
+    if effort:
+        generation_config["thinkingConfig"] = {
+            "thinkingLevel": effort.upper(),
+            "includeThoughts": False,
+        }
     if payload.get("max_output_tokens"):
-        request["generationConfig"] = {"maxOutputTokens": payload["max_output_tokens"]}
-    return request, visible_tools
+        generation_config["maxOutputTokens"] = payload["max_output_tokens"]
+    if generation_config:
+        request["generationConfig"] = generation_config
+    return model, request, visible_tools
 
 
-def provider_events(request, model_ref, open_code, env):
-    """Read each real provider event as the OpenCode plugin receives it."""
-    with tempfile.TemporaryDirectory(prefix="codex-gemini-stream-") as folder:
-        root_path = Path(folder)
-        request_file = root_path / "request.json"
-        event_file = root_path / "events.jsonl"
-        request_file.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
-        event_file.touch()
-        local_env = {**env, "CODEX_GEMINI_REQUEST_FILE": str(request_file), "CODEX_GEMINI_EVENT_FILE": str(event_file)}
-        process = subprocess.Popen(
-            [str(open_code), "--standalone", "run", "--archived", "--format", "json", "--agent", "codex-bridge",
-             "--model", model_ref, "--title", "Codex Gemini bridge", "Handle the caller's model request."],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=local_env, cwd=root_path,
-        )
-        deadline = time.monotonic() + 150
+def redact(text, secret):
+    return text.replace(secret, "[redacted]") if secret else text
+
+
+def retry_delay(error, attempt):
+    header = error.headers.get("Retry-After") if error.headers else None
+    if header:
         try:
-            with event_file.open("rb") as events:
-                while time.monotonic() < deadline:
-                    position = events.tell()
-                    line = events.readline()
-                    if not line.endswith(b"\n"):
-                        events.seek(position)
-                        if process.poll() is not None:
-                            raise RuntimeError("OpenCode exited before the Gemini stream completed.")
-                        time.sleep(0.02)
-                        continue
-                    event = json.loads(line)
-                    if event.get("end"):
-                        return
-                    if event.get("interrupted"):
-                        raise RuntimeError("AgentRouter interrupted the Gemini stream.")
-                    if "httpStatus" in event:
-                        status = event["httpStatus"]
-                        detail = event.get("message")
-                        raise RuntimeError(f"AgentRouter returned HTTP {status}" + (f". {detail}" if detail else "."))
-                    if "chunk" in event:
-                        yield event["chunk"]
-            raise RuntimeError("The Gemini request timed out.")
-        finally:
+            return max(0.5, min(float(header), 15.0))
+        except ValueError:
+            pass
+    return float(2 ** attempt)
+
+
+def provider_events(model, request, api_key):
+    """Stream Gemini SSE chunks directly from AgentRouter."""
+    encoded_model = urllib.parse.quote(model, safe="")
+    url = f"{BASE_URL}/models/{encoded_model}:streamGenerateContent?alt=sse"
+    body = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": USER_AGENT,
+        "x-goog-api-key": api_key,
+    }
+    response = None
+    for attempt in range(MAX_RETRIES + 1):
+        http_request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            response = urllib.request.urlopen(http_request, timeout=REQUEST_TIMEOUT)
+            break
+        except urllib.error.HTTPError as error:
+            raw = error.read(8192).decode("utf-8", errors="replace")
+            error.close()
+            if error.code in RETRY_STATUSES and attempt < MAX_RETRIES:
+                time.sleep(retry_delay(error, attempt))
+                continue
+            detail = None
             try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait()
+                parsed = json.loads(raw)
+                detail = (parsed.get("error") or {}).get("message") or parsed.get("message")
+            except ValueError:
+                detail = raw.strip() or None
+            if isinstance(detail, str):
+                detail = redact(detail, api_key)[:500]
+            raise RuntimeError(
+                f"AgentRouter returned HTTP {error.code}" + (f". {detail}" if detail else ".")
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            reason = str(getattr(error, "reason", error))
+            raise RuntimeError(f"AgentRouter request failed: {redact(reason, api_key)[:500]}") from None
+
+    try:
+        if response.headers.get_content_type() == "application/json":
+            yield json.loads(response.read().decode("utf-8", errors="replace"))
+            return
+        data_lines = []
+        while True:
+            raw_line = response.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    payload = "\n".join(data_lines)
+                    data_lines.clear()
+                    if payload != "[DONE]":
+                        yield json.loads(payload)
+                continue
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            payload = "\n".join(data_lines)
+            if payload != "[DONE]":
+                yield json.loads(payload)
+    except (TimeoutError, OSError, ValueError) as error:
+        raise RuntimeError(f"AgentRouter stream interrupted: {redact(str(error), api_key)[:500]}") from None
+    finally:
+        response.close()
 
 
 class Response:
